@@ -3382,6 +3382,15 @@ pub fn sourceNode(store: *const NodeStore, node_idx: Node.Idx) Node {
     return store.replaced_source_nodes.get(@fromBackingInt(@intCast(source_node)));
 }
 
+/// Keep only the first `len` captures of closure expression `closure_idx`.
+pub fn shrinkClosureCaptures(store: *NodeStore, closure_idx: CIR.Expr.Idx, len: u32) void {
+    const node = store.nodes.get(@fromBackingInt(@intCast(@backingInt(closure_idx))));
+    std.debug.assert(node.tag == .expr_closure);
+    const closure = &store.closure_data.items()[node.getPayload().expr_closure.closure_data_idx];
+    std.debug.assert(len <= closure.captures_len);
+    closure.captures_len = len;
+}
+
 /// Updates the body of an e_lambda expression.
 /// Used when the lambda was created with a placeholder body and needs to be updated
 /// after the actual body is canonicalized.
@@ -5729,6 +5738,31 @@ pub fn patternAt(store: *const NodeStore, span: CIR.Pattern.Span, offset: usize)
 /// Returns a slice of `CIR.Expr.Capture.Idx`
 pub fn sliceCaptures(store: *const NodeStore, span: CIR.Expr.Capture.Span) []CIR.Expr.Capture.Idx {
     return store.sliceFromSpan(CIR.Expr.Capture.Idx, span.span);
+}
+
+/// Removes from every closure's captures each capture whose binder
+/// `context.retiresCapture(binder)` names, keeping the others in order. Checking
+/// calls this when it retires every use of such a binder: the closure's body no
+/// longer reads the binder, so constructing the closure reads nothing for it.
+/// A closure that changes gets a fresh capture span, so a span another closure
+/// shares is never rewritten.
+pub fn removeRetiredClosureCaptures(store: *NodeStore, context: anytype) Allocator.Error!void {
+    try store.ensureScratch();
+    for (store.closure_data.items()) |*entry| {
+        const span: CIR.Expr.Capture.Span = .{ .span = .{ .start = entry.captures_start, .len = entry.captures_len } };
+        const retires_any = for (store.sliceCaptures(span)) |capture_idx| {
+            if (context.retiresCapture(store.getCapture(capture_idx).pattern_idx)) break true;
+        } else false;
+        if (!retires_any) continue;
+        const scratch_start = store.scratchTop("captures");
+        for (store.sliceCaptures(span)) |capture_idx| {
+            if (context.retiresCapture(store.getCapture(capture_idx).pattern_idx)) continue;
+            try store.addScratchCapture(capture_idx);
+        }
+        const kept = try store.capturesSpanFrom(scratch_start);
+        entry.captures_start = kept.span.start;
+        entry.captures_len = kept.span.len;
+    }
 }
 
 /// Returns a slice of statements from the store.
